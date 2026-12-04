@@ -6,6 +6,13 @@ import {
   joinOnlineRoom,
   updateLobbyConfig,
 } from './api/client';
+import {
+  createLocalOfflineState,
+  localApplyMove,
+  localChooseAiMove,
+  localPerformThrow,
+  localRematchState,
+} from './api/localFallbackEngine';
 import { soundEngine } from './audio/soundEngine';
 import Lobby from './components/Lobby';
 import GameHUD from './components/GameHUD';
@@ -19,6 +26,7 @@ export default function App() {
 
   const [gameState, setGameState] = useState(null);
   const [localPlayerId, setLocalPlayerId] = useState(null);
+  const [usingLocalEngine, setUsingLocalEngine] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
@@ -42,9 +50,9 @@ export default function App() {
     }
   }, []);
 
-  // Connect WebSocket whenever room_id + player_id is set
+  // Connect WebSocket whenever room_id + player_id is set (skipped in local fallback mode)
   useEffect(() => {
-    if (!gameState?.room_id) return;
+    if (!gameState?.room_id || usingLocalEngine) return;
     const url = buildWebSocketUrl(gameState.room_id, localPlayerId);
     const ws = new WebSocket(url);
     wsRef.current = ws;
@@ -88,7 +96,42 @@ export default function App() {
     return () => {
       ws.close();
     };
-  }, [gameState?.room_id, localPlayerId]);
+  }, [gameState?.room_id, localPlayerId, usingLocalEngine]);
+
+  // Local fallback AI runner (used only when running static without FastAPI backend)
+  useEffect(() => {
+    if (!usingLocalEngine || !gameState || gameState.phase !== 'playing') return;
+    const activeColor = gameState.turn_order[gameState.current_turn_index];
+    const activePlayer = gameState.players[activeColor];
+    if (!activePlayer?.is_ai) return;
+
+    const timer = setTimeout(() => {
+      if (gameState.turn_phase === 'throw') {
+        const { state, throwRes, actorColor } = localPerformThrow(gameState);
+        soundEngine.playCowrieRattle();
+        if (throwRes?.is_grace) {
+          setTimeout(() => soundEngine.playGraceChime(), 550);
+        }
+        setThrowAnim((prev) => ({ seq: prev.seq + 1, color: actorColor, active: true }));
+        setTimeout(() => setThrowAnim((prev) => ({ ...prev, active: false })), 1150);
+        setGameState(state);
+      } else if (gameState.turn_phase === 'move' && gameState.valid_moves.length > 0) {
+        const chosen = localChooseAiMove(gameState);
+        const { state, moveRes, actorColor } = localApplyMove(gameState, chosen.pawn_id, chosen.throw_id);
+        if (moveRes?.will_capture?.length > 0) {
+          soundEngine.playCapture();
+          setCheerColor(actorColor);
+          setTimeout(() => setCheerColor(null), 1800);
+        }
+        if (state.phase === 'finished') {
+          soundEngine.playVictory();
+        }
+        setGameState(state);
+      }
+    }, gameState.turn_phase === 'throw' ? 1050 : 950);
+
+    return () => clearTimeout(timer);
+  }, [usingLocalEngine, gameState]);
 
   // Keep selectedThrowId / selectedPawnId cleanly synced when valid_moves change
   useEffect(() => {
@@ -142,10 +185,15 @@ export default function App() {
     setError('');
     try {
       const data = await createOfflineRoom(payload);
+      setUsingLocalEngine(false);
       setLocalPlayerId(data.player_id);
       setGameState(data.state);
-    } catch (e) {
-      setError(e.message);
+    } catch {
+      // Static hosting fallback (e.g., Vercel without separate WebSocket backend)
+      const { state, playerId } = createLocalOfflineState(payload);
+      setUsingLocalEngine(true);
+      setLocalPlayerId(playerId);
+      setGameState(state);
     } finally {
       setLoading(false);
     }
@@ -156,11 +204,16 @@ export default function App() {
     setError('');
     try {
       const data = await createOnlineRoom(payload);
+      setUsingLocalEngine(false);
       setLocalPlayerId(data.player_id);
       setGameState(data.state);
       window.history.replaceState({}, '', `?room=${data.room_id}`);
     } catch (e) {
-      setError(e.message);
+      setError(
+        e.message?.includes('Failed to fetch') || e.message?.includes('404') || e.message?.includes('405')
+          ? 'Online rooms require the FastAPI WebSocket backend (set VITE_API_URL or run locally). Offline 2-4 Player & AI mode works right here!'
+          : e.message
+      );
     } finally {
       setLoading(false);
     }
@@ -199,10 +252,51 @@ export default function App() {
   };
 
   const sendAction = useCallback((payload) => {
+    if (usingLocalEngine) {
+      setGameState((prev) => {
+        if (!prev) return prev;
+        if (payload.action === 'throw_cowries') {
+          const { state, throwRes, actorColor } = localPerformThrow(prev);
+          soundEngine.playCowrieRattle();
+          if (throwRes?.is_grace) setTimeout(() => soundEngine.playGraceChime(), 550);
+          setThrowAnim((p) => ({ seq: p.seq + 1, color: actorColor, active: true }));
+          setTimeout(() => setThrowAnim((p) => ({ ...p, active: false })), 1150);
+          return state;
+        }
+        if (payload.action === 'move_pawn') {
+          const { state, moveRes, actorColor } = localApplyMove(prev, payload.pawn_id, payload.throw_id);
+          if (moveRes?.will_capture?.length > 0) {
+            soundEngine.playCapture();
+            setCheerColor(actorColor);
+            setTimeout(() => setCheerColor(null), 1800);
+          }
+          if (state.phase === 'finished') soundEngine.playVictory();
+          return state;
+        }
+        if (payload.action === 'rematch') {
+          return localRematchState(prev);
+        }
+        if (payload.action === 'emote') {
+          const activeColor = prev.turn_order[prev.current_turn_index];
+          setRecentEmotes((re) => ({ ...re, [activeColor]: payload.message }));
+          setTimeout(() => {
+            setRecentEmotes((re) => {
+              const c = { ...re };
+              if (c[activeColor] === payload.message) delete c[activeColor];
+              return c;
+            });
+          }, 3500);
+          return prev;
+        }
+        return prev;
+      });
+      return;
+    }
+
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify(payload));
     }
-  }, []);
+  }, [usingLocalEngine]);
 
   const handleThrowCowries = useCallback(() => {
     if (!canAct) return;
@@ -242,6 +336,7 @@ export default function App() {
 
   const handleExitToLobby = () => {
     disconnectWs();
+    setUsingLocalEngine(false);
     setGameState(null);
     setLocalPlayerId(null);
     setError('');
